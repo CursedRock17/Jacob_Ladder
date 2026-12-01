@@ -100,7 +100,7 @@ def generate_launch_description():
         output="screen",
         parameters=[
             {
-                "aruco_id": 0,
+                "aruco_id": 1,
                 "dictionary": 2,
                 "marker_size": 0.5,
             }
