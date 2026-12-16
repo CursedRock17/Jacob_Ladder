@@ -24,13 +24,14 @@ Edit `/etc/gdm3/custom.conf`, in the `[daemon]` section set:
 
 ```ini
 AutomaticLoginEnable=true
-AutomaticLogin=usmsm
+AutomaticLogin=<the drone's login user>
 ```
 
-One-liner (only works if the stock commented lines are present):
+One-liner (only works if the stock commented lines are present) — uses the
+current user, so run it while logged in as the drone account:
 
 ```bash
-sudo sed -i 's/^#  AutomaticLoginEnable = true/AutomaticLoginEnable=true/; s/^#  AutomaticLogin = user1/AutomaticLogin=usmsm/' /etc/gdm3/custom.conf
+sudo sed -i "s/^#  AutomaticLoginEnable = true/AutomaticLoginEnable=true/; s/^#  AutomaticLogin = user1/AutomaticLogin=$USER/" /etc/gdm3/custom.conf
 ```
 
 ## 3. Permanent /dev/ttyUSB0 access (no sudo)
@@ -50,56 +51,123 @@ sudo udevadm trigger --subsystem-match=tty
 
 ## 4. XRCE-DDS agent, translation node and VIO as boot services
 
-Unit files and launch scripts live in `~/Jacob_Ladder/services/`. The units run
-as the local user and point at the scripts in the repo (single source of truth
-— edit in the repo, then re-copy the .service files and `daemon-reload`).
+Unit templates and launch scripts live in `Jacob_Ladder/services/`. The units run
+as the user who owns the workspace and point at the scripts in the repo (single
+source of truth — edit in the repo, then re-run the installer below).
 
-On a new drone, first fix the username/paths inside the four files if they
-differ (check `User=`, `Group=` in the `.service` files and the
-`cd /home/<user>/Jacob_Ladder` + `ExecStart=` paths):
-
-```bash
-cd ~/Jacob_Ladder/services
-sed -i "s|/home/OLDUSER/|/home/$USER/|g" run_dds_agent.sh run_translation_node.sh run_vio.sh dds_agent.service translation_node.service vio.service
-sed -i "s/^User=.*/User=$USER/; s/^Group=.*/Group=$USER/" dds_agent.service translation_node.service vio.service
-chmod +x run_dds_agent.sh run_translation_node.sh run_vio.sh
-```
-
-Then install and enable:
+No username or path is baked into git. The `run_*.sh` scripts resolve the
+workspace from their own location (via `jl_env.sh`), and the `.service.in`
+templates carry `@JL_WS_ROOT@` / `@JL_USER@` placeholders that
+`install_services.sh` fills in for the machine it runs on. So on a new drone
+there is nothing to `sed` — just install and enable:
 
 ```bash
-sudo cp dds_agent.service translation_node.service vio.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable dds_agent.service translation_node.service vio.service
+cd ~/Jacob_Ladder
+./services/install_services.sh --dry-run   # inspect the generated units
+./services/install_services.sh             # render + install all of them
+sudo systemctl enable --now dds_agent.service translation_node.service vio.service
 ```
+
+Pass unit names to install a subset (`./services/install_services.sh dds_agent
+translation_node`), or set `JL_SERVICE_USER` / `JL_SERVICE_GROUP` to run them as
+somebody other than the workspace owner. `--enable` installs *and* enables and
+starts in one go.
+
+Alongside the units, the installer also puts in place the two things they depend
+on: the `99-oak-usb-power.rules` udev rule, and `/var/log/ros2` (which
+`aruco_tracker.service` sets `ROS_LOG_DIR` to — rclcpp will not create it, and
+the unit runs as a non-root user that cannot create it under `/var/log`).
+
+### ⚠ Conflict: the ARK image ships its own XRCE-DDS agent
+
+**The ARK Electronics Jetson image already runs an XRCE-DDS agent, and it will
+fight ours over the serial port.** Theirs is a *user*-level unit:
+
+| | ARK's | Ours |
+|---|---|---|
+| unit | `dds-agent.service` (hyphen), user-level | `dds_agent.service` (underscore), system-level |
+| enabled by default | yes | no |
+| launcher | `~/.local/bin/start_dds_agent.sh` | `services/run_dds_agent.sh` |
+| binary | eProsima snap, via `/usr/local/bin/MicroXRCEAgent` | `install/microxrcedds_agent/bin/MicroXRCEAgent` |
+| command | `MicroXRCEAgent serial -b 3000000 -D /dev/ttyTHS1` | `MicroXRCEAgent serial --dev $XRCE_DEV -b $XRCE_BAUD` (default `/dev/ttyTHS1` @ 921600) |
+
+Because the names differ and one is user-level while the other is system-level,
+systemd sees two unrelated units and will happily run both. They then open the
+same `/dev/ttyTHS1` at **different baud rates**; whichever loses the race either
+fails to open the port or garbles the link. **Run exactly one.**
+
+```bash
+# check what is running right now
+systemctl --user status dds-agent.service
+ps aux | grep MicroXRCEAgent
+
+# option A - keep ARK's: just never enable ours
+# option B - keep ours:
+systemctl --user disable --now dds-agent.service
+sudo systemctl enable --now dds_agent.service
+```
+
+`install_services.sh` detects this: it warns if ARK's agent is enabled or active,
+and refuses `--enable dds_agent` outright rather than creating the race.
+
+Whichever you keep, **its baud must match the flight controller's
+`SER_TEL2_BAUD`.** ARK's launcher hardcodes 3000000; ours defaults to 921600 and
+is overridable via `XRCE_BAUD`. A mismatch looks exactly like dead wiring.
 
 Notes:
-- `dds_agent.service` runs `MicroXRCEAgent serial --dev /dev/ttyUSB0 -b 921600`.
-  No sudo needed thanks to step 3. If the flight controller isn't plugged in,
-  the unit restarts every 5 s until it appears.
-- `vio.service` (since 2026-12-16) runs the RealSense cuVSLAM node at boot, so
-  PX4 gets a local position a few seconds after power-on and position mode
-  works without SSH. Keep the drone still on its gear while it boots: the VIO
-  frame is levelled with the Pixhawk's attitude when tracking starts. If the
-  camera dies or stops streaming, the node exits and systemd restarts it every
-  3 s. Logs: `journalctl -u vio -f`.
-- Camera / aruco / precision-land are still launched manually via
+- `dds_agent.service` runs
+  `MicroXRCEAgent serial --dev "${XRCE_DEV:-/dev/ttyTHS1}" -b "${XRCE_BAUD:-921600}"`.
+  The default device is the **GPIO UART** `/dev/ttyTHS1`, not `/dev/ttyUSB0` —
+  set `XRCE_DEV=/dev/ttyUSB0` via a `systemctl edit dds_agent` drop-in to go back
+  to the USB-TTL adapter. No sudo needed thanks to step 3. If the flight
+  controller isn't plugged in, the unit restarts every 5 s until it appears.
+- **This drone (Orin Nano devkit, 2026-12-15):** the header UART stopped
+  passing traffic despite a passing loopback test, so the agent runs over the
+  FTDI USB-UART on TELEM2 via a drop-in,
+  `/etc/systemd/system/dds_agent.service.d/override.conf`:
+  `Environment=XRCE_DEV=/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG03EZQ9-if00-port0`.
+  The repo default stays the header pins (`/dev/ttyTHS1`).
+- **Onboard DDS is shared memory + loopback only** (since 2026-12-16).
+  `jl_env.sh` exports `FASTRTPS_DEFAULT_PROFILES_FILE` =
+  `config/fastdds_onboard_profile.xml` for every script and service that
+  sources it. Why: a DDS participant binds to the IPs that exist when it
+  starts, and the Jetson boots onto its hotspot then moves to client WiFi, so
+  boot services went deaf after a switch ("the /fmu topics disappeared").
+  Requirements:
+  - **PX4 `UXRCE_DDS_PTCFG = 2`.** The agent builds PX4's participant from
+    what the client sends and ignores the default profile; PTCFG 2 makes it
+    use the `px4_participant` profile from the same XML.
+  - **Every onboard process uses the profile.** A participant with the stock
+    profile cannot discover one with this profile. Interactive shells get it
+    from `jl_env.sh` (the `template.bashrc` block); if `ros2 topic list` comes
+    up short, run `ros2 daemon stop` (the daemon keeps whatever profile it
+    started with).
+  - Laptops can no longer see drone topics natively: use Foxglove
+    (`launch_scripts/foxglove_wifi.sh`), which reaches the bridge over the
+    websocket.
+- **VIO startup alignment.** `vio.service` levels the cuVSLAM world frame with
+  the Pixhawk's attitude (`/fmu/out/vehicle_attitude`, 1 s mean) before the
+  first tracked frame, waiting up to 60 s for PX4. **Keep the drone still while
+  it boots.** The result is in `~/diagnostics` (`startup_alignment`) and the
+  service log. The node exits (and systemd restarts it) if the camera pipeline
+  dies or no stereo frame arrives for 5 s.
+- Aruco / precision-land are still launched manually via
   `launch_scripts/super_real.sh` (tmux). Their service files
-  (`usb_cam.service`, `aruco_tracker.service`) exist in `services/` but were
-  not enabled in this setup.
-- **DDS is pinned to shared memory + loopback** (`config/fastdds_onboard_profile.xml`,
-  since 2026-12-16). The three service scripts, `foxglove_wifi.sh` and
-  `~/.bashrc` (see `services/template.bashrc`) all export
-  `FASTRTPS_DEFAULT_PROFILES_FILE` to it. Why: a DDS participant binds to the
-  IPs that exist when it starts, and the Jetson switches between its hotspot
-  (10.42.0.1) and client WiFi. Processes started on one network went silent
-  after a switch, which is why /fmu topics used to "disappear". Every onboard
-  process must use this profile: one without it cannot discover the rest.
-  Native ROS tools on a laptop can't see the drone; use Foxglove (websocket)
-  or SSH. If `ros2 topic list` looks empty after changing profiles, run
-  `ros2 daemon stop`.
-- `super_real.sh` no longer launches the agent, translation node or VIO itself —
-  their tmux windows just tail the systemd service logs
+  (`aruco_tracker.service.in`) exist in `services/` but
+  were not enabled in this setup.
+- `vio.service` runs the cuVSLAM visual-odometry publisher. It was called
+  `usb_cam.service` until 2026-09-02 — a historical name that described neither
+  the camera nor the job. Enabling it makes the drone come up flight-ready with
+  no laptop and no network: `dds_agent` + `translation_node` + `vio` are the
+  whole GPS-denied position-estimate chain. `super_real.sh` detects it and
+  tails its log instead of starting a second copy that would fight for the
+  camera. Until 2026-07-30 `run_usb_cam.sh` named
+  `vo_publisher_px4_node`, which has never existed, so the unit failed with
+  `No executable found` and restarted every 5 s; it now runs
+  `cuvslam_publisher_px4_node`. Cross-check against
+  `ros2 pkg executables oak_d_visual_odometry` if it ever misbehaves again.
+- `super_real.sh` no longer launches the agent or translation node itself —
+  its first two tmux windows just tail the systemd service logs
   (`journalctl -u ... -f`), so there's no duplicate-process risk.
 
 ## Alternative FC link: Jetson GPIO UART (`/dev/ttyTHS1`) instead of USB-TTL
@@ -160,7 +228,7 @@ timeout 3 cat /dev/ttyTHS1 | xxd | head    # non-zero bytes = link is live
 
 ### Point the agent at `ttyTHS1`
 
-The service device is set by `XRCE_DEV` (default `/dev/ttyUSB0`). Quick manual run:
+The service device is set by `XRCE_DEV` (default `/dev/ttyTHS1`). Quick manual run:
 
 ```bash
 XRCE_DEV=/dev/ttyTHS1 bash ~/Jacob_Ladder/services/run_dds_agent.sh
@@ -252,12 +320,48 @@ RX). The `useful_commands.txt` snippet is not a valid check here — it uses
 
 ## 5. Reboot and verify
 
+### Current boot configuration (as of 2026-07-30)
+
+| Unit | Boot | Why |
+|---|---|---|
+| `dds_agent.service` | **enabled** | the XRCE-DDS link to the FC, `/dev/ttyTHS1` @ 921600 |
+| `translation_node.service` | **enabled** | PX4 message translation |
+| `aruco_tracker.service` | disabled | grabs a camera; launched via `super_real.sh` instead |
+| `vio.service` | **enabled** | cuVSLAM VIO; renamed from `usb_cam.service` 2026-09-02 |
+| `takeoff_hold.service` | **enabled** | registers the `TakeoffHold` external mode with PX4 |
+| `dds-agent.service` (ARK's, user-level) | **disabled** | conflicts — see the warning in section 4 |
+
 ```bash
 sudo reboot
 # after boot:
 nmcli connection show --active            # Hotspot active
 systemctl status dds_agent translation_node
 journalctl -u dds_agent -u translation_node -f
-ls -l /dev/ttyUSB0                        # crw-rw-rw-
+ls -l /dev/ttyTHS1                        # crw-rw---- root:dialout
 groups | grep dialout
+
+# exactly one agent, and it must be the system one:
+pgrep -ax MicroXRCEAgent
+systemctl --user is-enabled dds-agent.service   # expect: disabled
 ```
+
+### Confirming the FC link is actually up
+
+**`ros2 topic list` showing `/fmu/*` topics does NOT mean the link works.**
+`translation_node` registers those topic names itself the moment it starts, so
+they appear even with the flight controller unplugged. This is an easy way to
+convince yourself a dead link is healthy.
+
+Only two things prove a live link:
+
+```bash
+# 1. the agent logs a session
+journalctl -u dds_agent.service | grep -i "session established"
+
+# 2. data actually arrives from the FC
+ros2 topic echo /fmu/out/vehicle_status --once
+```
+
+If the agent log shows only `running... | fd: 3` and the `echo` times out, the
+serial link is down regardless of what `ros2 topic list` says — go to the
+troubleshooting section below.

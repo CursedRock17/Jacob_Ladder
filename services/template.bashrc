@@ -123,10 +123,12 @@ export OPENBLAS_CORETYPE=ARMV8
 export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
 export PATH="$PATH:/opt/nvim/"
 
-# Onboard DDS profile: every ROS 2 process on the Jetson uses shared memory +
-# loopback, so topics survive hotspot <-> WiFi switches. Native ROS tools on a
-# laptop cannot see the drone; use Foxglove. (Jacob_Ladder, 2026-12-16)
-export FASTRTPS_DEFAULT_PROFILES_FILE=/home/usmsm/Jacob_Ladder/config/fastdds_onboard_profile.xml
-
-# Easier Setup on each of our sourcing
-cd /home/usmsm/Jacob_Ladder/ && source install/setup.bash && source .venv/bin/activate
+# Easier Setup on each of our sourcing.
+# Set JL_WS_ROOT before this block if your clone is not at ~/Jacob_Ladder.
+# jl_env.sh also exports the onboard DDS profile (shared memory + loopback),
+# so ROS 2 topics survive hotspot <-> WiFi switches. Native ROS tools on a
+# laptop cannot see the drone; use Foxglove.
+: "${JL_WS_ROOT:=$HOME/Jacob_Ladder}"
+if [ -f "$JL_WS_ROOT/jl_env.sh" ]; then
+    cd "$JL_WS_ROOT" && source "$JL_WS_ROOT/jl_env.sh" && jl_source_ros && jl_source_venv
+fi

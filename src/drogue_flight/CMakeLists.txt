@@ -29,6 +29,12 @@ install(TARGETS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+# SITL only: republishes ArUco detections as /tag_detections for the planner
+install(PROGRAMS
+  drogue_flight/aruco_to_ranging.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 if(BUILD_TESTING)
     find_package(ament_lint_auto REQUIRED)
     ament_lint_auto_find_test_dependencies()
@@ -39,6 +45,12 @@ install(DIRECTORY launch
 )
 
 install(DIRECTORY config
+  DESTINATION share/${PROJECT_NAME}/
+)
+
+# YOLO weights: installed so nodes can find them via the package share directory
+# instead of an absolute path into somebody's home (see drogue_detection_node.py).
+install(DIRECTORY models
   DESTINATION share/${PROJECT_NAME}/
 )
 

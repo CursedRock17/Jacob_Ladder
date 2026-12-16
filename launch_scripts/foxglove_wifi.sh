@@ -14,14 +14,14 @@
 # Details: general_docs/reviewing_flight_data.md ("Watching live flight data")
 
 set -e
-cd "$(dirname "$0")/.."
-source /opt/ros/humble/setup.bash
-source install/setup.bash
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../jl_env.sh"
+cd "$JL_WS_ROOT"
+jl_source_ros
 
-# Onboard profile, the same one every Jetson process uses (SHM + loopback).
-# The bridge only needs local DDS; the laptop connects over its websocket.
-# (Was fastdds_wifi_profile.xml, which could not discover the boot services.)
-export FASTRTPS_DEFAULT_PROFILES_FILE="$(pwd)/config/fastdds_onboard_profile.xml"
+# The onboard DDS profile (SHM + loopback, exported by jl_env.sh above) is the
+# one every Jetson process uses; the bridge only needs local DDS and the
+# laptop connects over its websocket. fastdds_wifi_profile.xml could not
+# discover the boot services and is superseded.
 
 JPEG_QUALITY="${JPEG_QUALITY:-60}"
 
