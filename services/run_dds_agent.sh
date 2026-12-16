@@ -4,6 +4,10 @@ source /opt/ros/humble/setup.bash
 cd /home/usmsm/Jacob_Ladder
 source install/setup.bash
 
+# Onboard DDS profile (shared memory + loopback only): discovery must not
+# depend on the WiFi mode. See config/fastdds_onboard_profile.xml.
+export FASTRTPS_DEFAULT_PROFILES_FILE=/home/usmsm/Jacob_Ladder/config/fastdds_onboard_profile.xml
+
 # Run the Micro XRCE DDS Agent.
 # XRCE_DEV selects the serial link to the flight controller:
 #   /dev/ttyUSB0  — USB-TTL adapter (default)

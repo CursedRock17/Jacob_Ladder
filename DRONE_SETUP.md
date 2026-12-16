@@ -48,7 +48,7 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=tty
 ```
 
-## 4. XRCE-DDS agent + translation node as boot services
+## 4. XRCE-DDS agent, translation node and VIO as boot services
 
 Unit files and launch scripts live in `~/Jacob_Ladder/services/`. The units run
 as the local user and point at the scripts in the repo (single source of truth
@@ -60,29 +60,46 @@ differ (check `User=`, `Group=` in the `.service` files and the
 
 ```bash
 cd ~/Jacob_Ladder/services
-sed -i "s|/home/OLDUSER/|/home/$USER/|g" run_dds_agent.sh run_translation_node.sh dds_agent.service translation_node.service
-sed -i "s/^User=.*/User=$USER/; s/^Group=.*/Group=$USER/" dds_agent.service translation_node.service
-chmod +x run_dds_agent.sh run_translation_node.sh
+sed -i "s|/home/OLDUSER/|/home/$USER/|g" run_dds_agent.sh run_translation_node.sh run_vio.sh dds_agent.service translation_node.service vio.service
+sed -i "s/^User=.*/User=$USER/; s/^Group=.*/Group=$USER/" dds_agent.service translation_node.service vio.service
+chmod +x run_dds_agent.sh run_translation_node.sh run_vio.sh
 ```
 
 Then install and enable:
 
 ```bash
-sudo cp dds_agent.service translation_node.service /etc/systemd/system/
+sudo cp dds_agent.service translation_node.service vio.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable dds_agent.service translation_node.service
+sudo systemctl enable dds_agent.service translation_node.service vio.service
 ```
 
 Notes:
 - `dds_agent.service` runs `MicroXRCEAgent serial --dev /dev/ttyUSB0 -b 921600`.
   No sudo needed thanks to step 3. If the flight controller isn't plugged in,
   the unit restarts every 5 s until it appears.
-- Camera / aruco / precision-land / cuVSLAM are still launched manually via
+- `vio.service` (since 2026-12-16) runs the RealSense cuVSLAM node at boot, so
+  PX4 gets a local position a few seconds after power-on and position mode
+  works without SSH. Keep the drone still on its gear while it boots: the VIO
+  frame is levelled with the Pixhawk's attitude when tracking starts. If the
+  camera dies or stops streaming, the node exits and systemd restarts it every
+  3 s. Logs: `journalctl -u vio -f`.
+- Camera / aruco / precision-land are still launched manually via
   `launch_scripts/super_real.sh` (tmux). Their service files
   (`usb_cam.service`, `aruco_tracker.service`) exist in `services/` but were
   not enabled in this setup.
-- `super_real.sh` no longer launches the agent or translation node itself —
-  its first two tmux windows just tail the systemd service logs
+- **DDS is pinned to shared memory + loopback** (`config/fastdds_onboard_profile.xml`,
+  since 2026-12-16). The three service scripts, `foxglove_wifi.sh` and
+  `~/.bashrc` (see `services/template.bashrc`) all export
+  `FASTRTPS_DEFAULT_PROFILES_FILE` to it. Why: a DDS participant binds to the
+  IPs that exist when it starts, and the Jetson switches between its hotspot
+  (10.42.0.1) and client WiFi. Processes started on one network went silent
+  after a switch, which is why /fmu topics used to "disappear". Every onboard
+  process must use this profile: one without it cannot discover the rest.
+  Native ROS tools on a laptop can't see the drone; use Foxglove (websocket)
+  or SSH. If `ros2 topic list` looks empty after changing profiles, run
+  `ros2 daemon stop`.
+- `super_real.sh` no longer launches the agent, translation node or VIO itself —
+  their tmux windows just tail the systemd service logs
   (`journalctl -u ... -f`), so there's no duplicate-process risk.
 
 ## Alternative FC link: Jetson GPIO UART (`/dev/ttyTHS1`) instead of USB-TTL

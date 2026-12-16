@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <!--
+  SUPERSEDED 2026-12-16 by fastdds_onboard_profile.xml, which every onboard
+  process now uses. Participants on this profile bind to the WiFi IP that
+  exists when they start, and cannot discover the onboard (loopback-only)
+  participants. Kept for reference only.
+
   Fast DDS profile for ROS 2 nodes on the Jetson when a laptop views over WiFi.
 
   This is NOT the XRCE agent profile (that is config/fastdds_profile.xml and is

@@ -12,8 +12,8 @@ tmux kill-session -t $SESSION 2>/dev/null
 
 echo "=== Drone Launch Script ==="
 echo ""
-echo "NOTE: uXRCE Agent and Translation Node now run as systemd services"
-echo "(dds_agent.service, translation_node.service) — started at boot."
+echo "NOTE: uXRCE Agent, Translation Node and VIO now run as systemd services"
+echo "(dds_agent.service, translation_node.service, vio.service) — started at boot."
 echo "Their tmux windows just tail the service logs."
 echo ""
 
@@ -27,11 +27,12 @@ echo "[2/9] Translation Node Status (service log)..."
 tmux new-window -t $SESSION -n "Translation Node"
 tmux send-keys -t $SESSION:"Translation Node" "systemctl status translation_node.service --no-pager; journalctl -u translation_node.service -f" Enter
 
-# tmux send-keys -t $SESSION:"Camera 
-# Window 3: VIO
-echo "[3/9] Starting VIO via cuVSLAM..."
+# Window 3: VIO (systemd service since 2026-12-16 — log view only).
+# vio.service starts at boot so position mode works without SSH. Do NOT
+# also launch the node here: two instances would fight over the RealSense.
+echo "[3/9] VIO Status (service log)..."
 tmux new-window -t $SESSION -n "cuVSLAM"
-tmux send-keys -t $SESSION:"cuVSLAM" "ros2 launch oak_d_visual_odometry cuvslam_px4.launch.py" Enter
+tmux send-keys -t $SESSION:"cuVSLAM" "systemctl status vio.service --no-pager; journalctl -u vio.service -f" Enter
 
 # Window 4: OAK-D Lite Camera Node — RETIRED 2026-07-16. The Lite was removed
 # from the airframe; the cuVSLAM node (window 3) now publishes the OAK-D S2's
@@ -85,7 +86,7 @@ echo "  Ctrl+B then W       : visual window picker"
 echo "  Ctrl+B then 0-9     : jump to window by number"
 echo "  Ctrl+B then D       : detach (everything keeps running)"
 echo "  tmux attach -t drone: reattach after disconnect"
-echo "  Restart a service   : sudo systemctl restart dds_agent translation_node"
+echo "  Restart a service   : sudo systemctl restart dds_agent translation_node vio"
 echo ""
 
 # Attach on the first window

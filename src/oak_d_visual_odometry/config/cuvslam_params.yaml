@@ -120,7 +120,11 @@ oak_d_cuvslam_px4_publisher:
     # The result is on ~/diagnostics as startup_alignment.
     align_with_px4_attitude: true
     px4_attitude_topic: /fmu/out/vehicle_attitude
-    px4_attitude_wait_s: 10.0
+    # 60 s because this runs as a boot service (vio.service): the Jetson and
+    # the Pixhawk power up together, and DDS discovery right after boot can
+    # be slow. No poses reach PX4 while it waits, so PX4 just reports no
+    # local position yet.
+    px4_attitude_wait_s: 60.0
     px4_attitude_window_s: 1.0
     # OAK-D S2 moved to the forward mount (2026-07-16) after the 30/45 degree
     # tilted mounts produced scale errors in flight; forward-facing ground
@@ -199,3 +203,6 @@ oak_d_cuvslam_px4_publisher:
     # mid-blackout that way). A pose with fewer 3D landmarks than this is
     # treated as tracking loss. Healthy scenes on this rig: 24-110.
     min_landmarks_3d: 10
+    # No stereo frame for this long = dead camera: the node exits so
+    # vio.service restarts it (it re-opens the RealSense on start).
+    stream_timeout_s: 5.0

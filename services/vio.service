@@ -1,0 +1,29 @@
+[Unit]
+Description=RealSense cuVSLAM VIO -> PX4 vehicle_visual_odometry
+# The agent must be up for poses to reach PX4. The node itself waits (up to
+# px4_attitude_wait_s) for PX4 attitude before it starts tracking.
+After=dds_agent.service
+Wants=dds_agent.service
+# Never give up restarting: a drone with no VIO has no local position.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=usmsm
+Group=usmsm
+ExecStart=/bin/bash /home/usmsm/Jacob_Ladder/services/run_vio.sh
+# The node exits non-zero if the camera dies or stops streaming
+# (stream_timeout_s). Restart re-opens the camera; the new process bumps
+# reset_counter so EKF2 treats the new VIO origin as a reset.
+Restart=always
+RestartSec=3
+# The camera thread is stopped cleanly on SIGINT, like Ctrl-C in a terminal.
+KillSignal=SIGINT
+TimeoutStopSec=15
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vio_service
+
+[Install]
+WantedBy=multi-user.target

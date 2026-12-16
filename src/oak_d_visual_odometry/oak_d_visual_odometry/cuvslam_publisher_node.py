@@ -26,6 +26,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
 import math
+import os
 import re
 import threading
 import time
@@ -135,7 +136,11 @@ class CuVslamPublisherNode(Node):
         # pose stream is discontinuous (tracking loss or a long frame gap) so
         # it re-references instead of fusing the jump as motion.
         self._tracking_lost = False
-        self._reset_counter = 0
+        # Random start so a restarted process (e.g. systemd restarting the
+        # boot service after a camera failure) does not resume the previous
+        # process's counter: EKF2 must see a change to treat the new cuVSLAM
+        # world origin as a reset rather than fusing the jump as motion.
+        self._reset_counter = os.urandom(1)[0]
         self._stable_frames = 0
         self._last_landmarks_3d: int | None = None
         self._last_capture_latency_ms: float | None = None
@@ -182,12 +187,24 @@ class CuVslamPublisherNode(Node):
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._pipeline_loop, daemon=True)
         self._worker.start()
+        # The worker swallows camera/pipeline exceptions and returns; without
+        # this the process would stay up but silent, and a supervisor
+        # (vio.service) would never restart it.
+        self.create_timer(1.0, self._check_worker)
 
         mode = "stereo+IMU" if self._enable_imu_fusion else "stereo"
         self.get_logger().info(
             f"{node_name} started; opening {self._camera_backend} camera for "
             f"cuVSLAM ({mode})"
         )
+
+    def _check_worker(self):
+        if self._worker.is_alive() or self._stop.is_set():
+            return
+        self.get_logger().fatal(
+            "camera pipeline exited; shutting down so the supervisor restarts it"
+        )
+        raise SystemExit(1)
 
     def _create_publishers(self):
         """Create every ROS publisher; optional ones stay None when disabled."""
@@ -275,6 +292,9 @@ class CuVslamPublisherNode(Node):
         self.declare_parameter("realsense_serial", "")
         # Leave off for VIO: the projected dot pattern moves with the camera.
         self.declare_parameter("realsense_emitter_enabled", False)
+        # No stereo frame for this long (after streaming started) is treated
+        # as a dead camera: the pipeline exits and the process restarts.
+        self.declare_parameter("stream_timeout_s", 5.0)
         # -- DepthAI device & streams --
         # Pin to a specific OAK device by DepthAI deviceId (MXID). Empty means
         # first available — unsafe when a second OAK is also plugged in.
@@ -446,6 +466,7 @@ class CuVslamPublisherNode(Node):
         self._camera_backend = (
             str(self.get_parameter("camera_backend").value).strip().lower()
         )
+        self._stream_timeout_s = float(self.get_parameter("stream_timeout_s").value)
         if self._camera_backend not in ("oak", "realsense"):
             raise ValueError(
                 f"camera_backend must be 'oak' or 'realsense', got "
@@ -803,11 +824,22 @@ class CuVslamPublisherNode(Node):
             source.start()
             print("[cuvslam] RealSense streaming", flush=True)
 
+            last_frame = time.monotonic()
+
+            def check_stream():
+                stalled = time.monotonic() - last_frame
+                if stalled > self._stream_timeout_s:
+                    raise RuntimeError(
+                        f"no stereo frames from the RealSense for {stalled:.1f}s"
+                    )
+
             dropped = 0
             while dropped < self._warmup_frames and not self._stop.is_set():
                 if source.poll_stereo() is not None:
                     dropped += 1
+                    last_frame = time.monotonic()
                 else:
+                    check_stream()
                     time.sleep(0.002)
 
             n_stereo = 0
@@ -816,9 +848,12 @@ class CuVslamPublisherNode(Node):
                 idle = True
                 group = source.poll_stereo()
                 if group is not None:
+                    last_frame = time.monotonic()
                     self._handle_stereo_group(tracker, group)
                     n_stereo += 1
                     idle = False
+                else:
+                    check_stream()
 
                 rgb_frame = source.poll_color()
                 if rgb_frame is not None:

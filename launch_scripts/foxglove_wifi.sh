@@ -18,7 +18,10 @@ cd "$(dirname "$0")/.."
 source /opt/ros/humble/setup.bash
 source install/setup.bash
 
-export FASTRTPS_DEFAULT_PROFILES_FILE="$(pwd)/config/fastdds_wifi_profile.xml"
+# Onboard profile, the same one every Jetson process uses (SHM + loopback).
+# The bridge only needs local DDS; the laptop connects over its websocket.
+# (Was fastdds_wifi_profile.xml, which could not discover the boot services.)
+export FASTRTPS_DEFAULT_PROFILES_FILE="$(pwd)/config/fastdds_onboard_profile.xml"
 
 JPEG_QUALITY="${JPEG_QUALITY:-60}"
 

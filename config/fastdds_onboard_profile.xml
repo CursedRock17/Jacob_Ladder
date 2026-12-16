@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  Fast DDS profile for every onboard ROS 2 / XRCE participant on the Jetson
+  (dds_agent, translation_node, vio services; super_real.sh nodes; shells).
+
+  WHY (2026-12-16): a participant binds its UDP sockets to the IP addresses
+  that exist when it is created. At boot NetworkManager briefly raises the
+  Jetson hotspot (10.42.0.1) and then switches to client WiFi, so the
+  boot-time services were left bound to an address that no longer existed:
+  they could not send discovery traffic and every later process (VIO, CLI,
+  foxglove) saw zero /fmu topics. Pinning DDS to loopback + shared memory
+  makes onboard discovery independent of WiFi: hotspot, client WiFi, or none.
+
+  Foxglove is unaffected: foxglove_bridge runs onboard and reaches the laptop
+  over a websocket, not DDS. Native DDS tools on a laptop will NOT see these
+  participants; use foxglove (or SSH) instead.
+-->
+<dds>
+    <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+        <transport_descriptors>
+            <!-- Same 16 MB segment as fastdds_wifi_profile.xml: the default
+                 512 KB is smaller than one raw camera frame. -->
+            <transport_descriptor>
+                <transport_id>shm_big_segment</transport_id>
+                <type>SHM</type>
+                <segment_size>16777216</segment_size>
+            </transport_descriptor>
+            <transport_descriptor>
+                <transport_id>udp_loopback</transport_id>
+                <type>UDPv4</type>
+                <interfaceWhiteList>
+                    <address>127.0.0.1</address>
+                </interfaceWhiteList>
+            </transport_descriptor>
+        </transport_descriptors>
+        <participant profile_name="onboard_default_participant" is_default_profile="true">
+            <rtps>
+                <name>onboard_default_participant</name>
+                <userTransports>
+                    <transport_id>shm_big_segment</transport_id>
+                    <transport_id>udp_loopback</transport_id>
+                </userTransports>
+                <useBuiltinTransports>false</useBuiltinTransports>
+                <builtin>
+                    <writerHistoryMemoryPolicy>PREALLOCATED_WITH_REALLOC</writerHistoryMemoryPolicy>
+                    <readerHistoryMemoryPolicy>PREALLOCATED_WITH_REALLOC</readerHistoryMemoryPolicy>
+                    <!-- Discovery by unicast to localhost: multicast does not
+                         run on the loopback interface. -->
+                    <initialPeersList>
+                        <locator>
+                            <udpv4>
+                                <address>127.0.0.1</address>
+                            </udpv4>
+                        </locator>
+                    </initialPeersList>
+                </builtin>
+            </rtps>
+        </participant>
+
+        <!-- The XRCE agent's participant for PX4. The agent does NOT apply the
+             default profile above: PX4 describes the participant over the
+             serial link and the agent builds it on library defaults (so it
+             kept binding to whatever WiFi IP existed). With PX4 parameter
+             UXRCE_DDS_PTCFG = 2 ("Custom participant"), PX4 asks the agent for
+             this profile by name instead. Must match the default profile's
+             transports, or onboard nodes cannot discover PX4's topics. -->
+        <participant profile_name="px4_participant">
+            <rtps>
+                <name>px4_participant</name>
+                <userTransports>
+                    <transport_id>shm_big_segment</transport_id>
+                    <transport_id>udp_loopback</transport_id>
+                </userTransports>
+                <useBuiltinTransports>false</useBuiltinTransports>
+                <builtin>
+                    <writerHistoryMemoryPolicy>PREALLOCATED_WITH_REALLOC</writerHistoryMemoryPolicy>
+                    <readerHistoryMemoryPolicy>PREALLOCATED_WITH_REALLOC</readerHistoryMemoryPolicy>
+                    <initialPeersList>
+                        <locator>
+                            <udpv4>
+                                <address>127.0.0.1</address>
+                            </udpv4>
+                        </locator>
+                    </initialPeersList>
+                </builtin>
+            </rtps>
+        </participant>
+    </profiles>
+</dds>
