@@ -1,7 +1,8 @@
-"""OAK-D PyCuVSLAM publisher.
+"""OAK-D / Intel RealSense PyCuVSLAM publisher.
 
-This node runs NVIDIA cuVSLAM on the host from synchronized OAK-D stereo
-frames:
+This node runs NVIDIA cuVSLAM on the host from synchronized stereo frames,
+from either an OAK-D (DepthAI) or an Intel RealSense D4xx (pyrealsense2),
+selected by the ``camera_backend`` parameter:
 
   /slam/odometry  geometry_msgs/PoseStamped  rig-in-cuvslam-world
   /tf             tf2_msgs/TFMessage         cuvslam_world -> oak_camera
@@ -31,8 +32,13 @@ import time
 from typing import Any
 
 import cv2
-import depthai as dai
 import numpy as np
+
+try:
+    import depthai as dai
+except ImportError:
+    # Only the "oak" backend needs DepthAI.
+    dai = None  # ty: ignore[invalid-assignment]
 
 from cv_bridge import CvBridge
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
@@ -59,11 +65,12 @@ except ImportError as exc:
     CUVSLAM_IMPORT_ERROR = exc
 
 try:
-    from px4_msgs.msg import VehicleOdometry
+    from px4_msgs.msg import VehicleAttitude, VehicleOdometry
 
     PX4_AVAILABLE = True
 except ImportError:
     VehicleOdometry = None  # ty: ignore[invalid-assignment]
+    VehicleAttitude = None  # ty: ignore[invalid-assignment]
     PX4_AVAILABLE = False
 
 
@@ -149,13 +156,37 @@ class CuVslamPublisherNode(Node):
         self._rate_last_counts = dict(self._rate_counts)
         self._rate_last_time = time.monotonic()
 
+        # Startup alignment of the cuVSLAM world frame to NED. Without it the
+        # vehicle is assumed level when tracking starts, and any startup tilt
+        # (uneven ground, mount angle) tilts the whole VIO frame.
+        self._attitude_lock = threading.Lock()
+        self._px4_tilt_samples: deque[tuple[int, float, float]] = deque(maxlen=500)
+        self._world_aligned = False
+        self._align_wait_start: float | None = None
+        self._alignment_desc = "pending"
+        self._attitude_subscription = None
+        if self._align_with_px4_attitude:
+            if self._publish_px4_requested and VehicleAttitude is not None:
+                self._attitude_subscription = self.create_subscription(
+                    VehicleAttitude,
+                    self._px4_attitude_topic,
+                    self._on_px4_attitude,
+                    PX4_QOS,
+                )
+            else:
+                self.get_logger().warn(
+                    "align_with_px4_attitude needs the PX4 node and px4_msgs; "
+                    "assuming the vehicle is level at startup"
+                )
+
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._pipeline_loop, daemon=True)
         self._worker.start()
 
         mode = "stereo+IMU" if self._enable_imu_fusion else "stereo"
         self.get_logger().info(
-            f"{node_name} started; opening OAK-D DepthAI pipeline for cuVSLAM ({mode})"
+            f"{node_name} started; opening {self._camera_backend} camera for "
+            f"cuVSLAM ({mode})"
         )
 
     def _create_publishers(self):
@@ -235,6 +266,15 @@ class CuVslamPublisherNode(Node):
     # ---------- parameters ----------
 
     def _declare_params(self):
+        # -- camera backend --
+        # "oak" (DepthAI) or "realsense" (pyrealsense2). The RealSense path
+        # streams the factory-rectified infrared pair (emitter off) and the
+        # color camera; rig origin is the left infrared imager.
+        self.declare_parameter("camera_backend", "oak")
+        # RealSense serial number; empty means first available.
+        self.declare_parameter("realsense_serial", "")
+        # Leave off for VIO: the projected dot pattern moves with the camera.
+        self.declare_parameter("realsense_emitter_enabled", False)
         # -- DepthAI device & streams --
         # Pin to a specific OAK device by DepthAI deviceId (MXID). Empty means
         # first available — unsafe when a second OAK is also plugged in.
@@ -313,6 +353,15 @@ class CuVslamPublisherNode(Node):
 
         # -- PX4 output: mounting, frames, covariance --
         self.declare_parameter("init_yaw_offset_deg", 0.0)
+        # Align the VIO frame's gravity axis with the flight controller's
+        # attitude at the first tracked frame: roll/pitch come from PX4's EKF2
+        # (averaged over px4_attitude_window_s), heading stays
+        # init_yaw_offset_deg so vision keeps defining yaw. Tracking waits up to
+        # px4_attitude_wait_s for attitude, then falls back to assuming level.
+        self.declare_parameter("align_with_px4_attitude", True)
+        self.declare_parameter("px4_attitude_topic", "/fmu/out/vehicle_attitude")
+        self.declare_parameter("px4_attitude_wait_s", 10.0)
+        self.declare_parameter("px4_attitude_window_s", 1.0)
         # How the camera is bolted to the airframe: "forward", "down" (nadir),
         # or "down<degrees>" (angle of depression of the boresight below
         # body-horizontal, e.g. "down30"). Resolved in _preset_r_body_cam.
@@ -394,6 +443,14 @@ class CuVslamPublisherNode(Node):
         self.declare_parameter("rig_from_imu_rotation_xyzw", [0.0, 0.0, 0.0, 1.0])
 
     def _load_params(self):
+        self._camera_backend = (
+            str(self.get_parameter("camera_backend").value).strip().lower()
+        )
+        if self._camera_backend not in ("oak", "realsense"):
+            raise ValueError(
+                f"camera_backend must be 'oak' or 'realsense', got "
+                f"'{self._camera_backend}'"
+            )
         self._width = int(self.get_parameter("width").value)
         self._height = int(self.get_parameter("height").value)
         self._camera_fps = float(self.get_parameter("camera_fps").value)
@@ -477,6 +534,18 @@ class CuVslamPublisherNode(Node):
             self.get_parameter("features_camera_info_topic").value
         )
         self._px4_topic = str(self.get_parameter("px4_topic").value)
+        self._align_with_px4_attitude = bool(
+            self.get_parameter("align_with_px4_attitude").value
+        )
+        self._px4_attitude_topic = str(
+            self.get_parameter("px4_attitude_topic").value
+        )
+        self._px4_attitude_wait_s = float(
+            self.get_parameter("px4_attitude_wait_s").value
+        )
+        self._px4_attitude_window_s = float(
+            self.get_parameter("px4_attitude_window_s").value
+        )
 
         self._t_body_cam = np.array(
             self._list_param("t_body_cam", 3, float), dtype=np.float64
@@ -496,8 +565,11 @@ class CuVslamPublisherNode(Node):
             self._R_body_cam = self._preset_r_body_cam()
 
         yaw_deg = float(self.get_parameter("init_yaw_offset_deg").value)
+        self._init_yaw_rad = math.radians(yaw_deg)
+        # Level-startup assumption; replaced at the first tracked frame by
+        # the PX4 roll/pitch when align_with_px4_attitude is on.
         self._R_ned_world = frames.r_ned_from_cuvslam_world(
-            math.radians(yaw_deg), self._R_body_cam
+            self._init_yaw_rad, self._R_body_cam
         )
 
         self._pos_var = np.array(
@@ -571,6 +643,13 @@ class CuVslamPublisherNode(Node):
     # ---------- DepthAI + cuVSLAM pipeline ----------
 
     def _pipeline_loop(self):
+        if self._camera_backend == "realsense":
+            self._realsense_loop()
+            return
+        if dai is None:
+            print("[cuvslam] camera_backend 'oak' needs depthai installed", flush=True)
+            self.get_logger().error("depthai is not installed")
+            return
         device = None
         try:
             try:
@@ -647,6 +726,154 @@ class CuVslamPublisherNode(Node):
                 except Exception:
                     pass
 
+    # ---------- RealSense + cuVSLAM pipeline ----------
+
+    def _realsense_loop(self):
+        from .realsense_source import RealSenseSource
+
+        source = None
+        try:
+            try:
+                vslam.warm_up_gpu()
+            except Exception as exc:
+                print(f"[cuvslam] warm_up_gpu failed: {exc!r}", flush=True)
+
+            if self._publish_imu or self._enable_imu_fusion:
+                # Not wired up yet: the D435i accel/gyro are separate,
+                # differently-clocked HID streams (and the Motion Module is
+                # not even enumerated on this Jetson kernel), and NVIDIA
+                # flags Python-API inertial mode on Jetson as unreliable.
+                self.get_logger().warn(
+                    "RealSense backend is stereo-only; ignoring publish_imu / "
+                    "enable_imu_fusion"
+                )
+                self._enable_imu_fusion = False
+            if not self._rectified_stereo_camera:
+                self.get_logger().info(
+                    "RealSense infrared streams are factory-rectified; forcing "
+                    "rectified_stereo_camera=true"
+                )
+                self._rectified_stereo_camera = True
+
+            source = RealSenseSource(
+                serial=str(self.get_parameter("realsense_serial").value or ""),
+                width=self._width,
+                height=self._height,
+                fps=self._camera_fps,
+                rgb_fps=self._rgb_fps,
+                publish_rgb=self._publish_rgb,
+                emitter_enabled=bool(
+                    self.get_parameter("realsense_emitter_enabled").value
+                ),
+                log=lambda m: print(m, flush=True),
+            )
+            print(
+                f"[cuvslam] opened {source.name} (serial {source.serial}), "
+                f"baseline {np.linalg.norm(source.rig_from_right_translation) * 100:.2f} cm",
+                flush=True,
+            )
+
+            cameras = [
+                self._rs_vslam_camera(
+                    source.left_intrinsics, None, None, self._left_border_mask
+                ),
+                self._rs_vslam_camera(
+                    source.right_intrinsics,
+                    source.rig_from_right_rotation,
+                    source.rig_from_right_translation,
+                    self._right_border_mask,
+                ),
+            ]
+            print("[cuvslam] creating cuVSLAM tracker", flush=True)
+            tracker = self._create_tracker(None, cameras=cameras)
+
+            self._left_camera_info = self._rs_camera_info(
+                source.left_intrinsics, self._left_frame_id
+            )
+            self._right_camera_info = self._rs_camera_info(
+                source.right_intrinsics,
+                self._right_frame_id,
+                baseline_m=float(source.rig_from_right_translation[0]),
+            )
+            if source.has_color:
+                self._rgb_camera_info = self._rs_camera_info(
+                    source.color_intrinsics, self._rig_frame_id
+                )
+
+            source.start()
+            print("[cuvslam] RealSense streaming", flush=True)
+
+            dropped = 0
+            while dropped < self._warmup_frames and not self._stop.is_set():
+                if source.poll_stereo() is not None:
+                    dropped += 1
+                else:
+                    time.sleep(0.002)
+
+            n_stereo = 0
+            n_rgb = 0
+            while not self._stop.is_set():
+                idle = True
+                group = source.poll_stereo()
+                if group is not None:
+                    self._handle_stereo_group(tracker, group)
+                    n_stereo += 1
+                    idle = False
+
+                rgb_frame = source.poll_color()
+                if rgb_frame is not None:
+                    self._publish_rgb_frame(rgb_frame)
+                    n_rgb += 1
+                    idle = False
+
+                total = n_stereo + n_rgb
+                if not idle and total % 300 == 0:
+                    print(
+                        f"[cuvslam] counts: stereo={n_stereo} rgb={n_rgb}",
+                        flush=True,
+                    )
+                if idle:
+                    time.sleep(0.001)
+        except Exception as exc:
+            print(f"[cuvslam] pipeline EXCEPTION: {exc!r}", flush=True)
+            self.get_logger().error(f"cuVSLAM RealSense pipeline failed: {exc}")
+        finally:
+            if source is not None:
+                source.stop()
+
+    def _rs_vslam_camera(self, intrinsics, rotation, translation_m, border_mask):
+        camera = vslam.Camera()
+        camera.distortion = vslam.Distortion(vslam.Distortion.Model.Pinhole)
+        camera.focal = np.array([intrinsics.fx, intrinsics.fy], dtype=np.float64)
+        camera.principal = np.array([intrinsics.ppx, intrinsics.ppy], dtype=np.float64)
+        camera.size = np.array([intrinsics.width, intrinsics.height], dtype=np.int64)
+        if rotation is not None:
+            camera.rig_from_camera = vslam.Pose(
+                rotation=frames.rot_to_quat_xyzw(rotation).tolist(),
+                translation=[float(v) for v in translation_m],
+            )
+        camera.border_top = border_mask[0]
+        camera.border_bottom = border_mask[1]
+        camera.border_left = border_mask[2]
+        camera.border_right = border_mask[3]
+        return camera
+
+    @staticmethod
+    def _rs_camera_info(intrinsics, frame_id, baseline_m: float = 0.0):
+        msg = CameraInfo()
+        msg.width = intrinsics.width
+        msg.height = intrinsics.height
+        msg.header.frame_id = frame_id
+        msg.distortion_model = "plumb_bob"
+        msg.d = [float(c) for c in list(intrinsics.coeffs)[:5]]
+        fx, fy, cx, cy = intrinsics.fx, intrinsics.fy, intrinsics.ppx, intrinsics.ppy
+        msg.k = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
+        msg.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        # ROS stereo convention: right camera P[3] = -fx * baseline, where the
+        # baseline is the right camera's x position in the left frame.
+        msg.p = [fx, 0.0, cx, -fx * baseline_m, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
+        return msg
+
     def _create_stereo_cameras(self, pipeline):
         print("[cuvslam] creating CAM_B (left mono)", flush=True)
         left = pipeline.create(dai.node.Camera).build(
@@ -707,8 +934,13 @@ class CuVslamPublisherNode(Node):
         # inertial mode into dead-reckoning divergence. 600 packets ≈ 3 s.
         return imu.out.createOutputQueue(maxSize=600, blocking=False)
 
-    def _create_tracker(self, calibration):
-        cameras = [
+    def _create_tracker(self, calibration, cameras=None):
+        if cameras is None:
+            cameras = self._oak_vslam_cameras(calibration)
+        return self._tracker_from_cameras(cameras, calibration)
+
+    def _oak_vslam_cameras(self, calibration):
+        return [
             self._create_vslam_camera(
                 calibration,
                 dai.CameraBoardSocket.CAM_B,
@@ -723,6 +955,7 @@ class CuVslamPublisherNode(Node):
             ),
         ]
 
+    def _tracker_from_cameras(self, cameras, calibration=None):
         rig = vslam.Rig(cameras)
         if self._enable_imu_fusion:
             imu_calibration = self._create_vslam_imu(calibration)
@@ -1000,6 +1233,11 @@ class CuVslamPublisherNode(Node):
             )
             return
 
+        if not self._world_aligned and not self._try_align_world():
+            # Still waiting for PX4 attitude: hold off on the first track()
+            # so cuVSLAM's world frame is fixed at an attitude we know.
+            return
+
         self._check_frame_gap(timestamp_ns)
         self._register_imu_until(tracker, timestamp_ns)
 
@@ -1033,6 +1271,75 @@ class CuVslamPublisherNode(Node):
             publish_px4=self._pose_health_gate(tracker, pose, timestamp_ns),
             host_capture_ns=self._host_timestamp_to_ns(message_group),
         )
+
+    # ---------- startup alignment ----------
+
+    def _on_px4_attitude(self, msg):
+        w, x, y, z = (float(v) for v in msg.q)
+        norm = math.sqrt(w * w + x * x + y * y + z * z)
+        if not math.isfinite(norm) or abs(norm - 1.0) > 0.1:
+            return
+        roll, pitch = frames.roll_pitch_from_r_ned_body(frames.quat_to_rot(x, y, z, w))
+        with self._attitude_lock:
+            self._px4_tilt_samples.append((time.monotonic_ns(), roll, pitch))
+
+    def _recent_px4_tilt(self) -> tuple[float, float, int] | None:
+        """Mean (roll, pitch, n) over the last px4_attitude_window_s, or None."""
+        cutoff = time.monotonic_ns() - int(self._px4_attitude_window_s * 1e9)
+        with self._attitude_lock:
+            recent = [(r, p) for t, r, p in self._px4_tilt_samples if t >= cutoff]
+        if len(recent) < 5:
+            return None
+        rolls, pitches = zip(*recent)
+        return float(np.mean(rolls)), float(np.mean(pitches)), len(recent)
+
+    def _try_align_world(self) -> bool:
+        """Fix the cuVSLAM world -> NED rotation; False while still waiting."""
+        if self._attitude_subscription is None:
+            self._alignment_desc = "level (assumed)"
+            self._world_aligned = True
+            return True
+
+        now = time.monotonic()
+        if self._align_wait_start is None:
+            self._align_wait_start = now
+            self.get_logger().info(
+                f"Waiting up to {self._px4_attitude_wait_s:.0f}s for PX4 attitude "
+                f"on {self._px4_attitude_topic} to level the VIO frame"
+            )
+
+        tilt = self._recent_px4_tilt()
+        if tilt is not None:
+            roll, pitch, n = tilt
+            self._R_ned_world = (
+                frames.r_ned_from_body_tilted(roll, pitch, self._init_yaw_rad)
+                @ self._R_body_cam
+            )
+            self._alignment_desc = (
+                f"px4 roll={math.degrees(roll):+.2f} pitch={math.degrees(pitch):+.2f} deg"
+            )
+            self.get_logger().info(
+                f"VIO frame aligned to PX4 attitude ({n} samples): "
+                f"roll={math.degrees(roll):+.2f} deg pitch={math.degrees(pitch):+.2f} deg"
+            )
+            if max(abs(roll), abs(pitch)) > math.radians(15.0):
+                self.get_logger().warn(
+                    "Startup tilt over 15 deg -- is the vehicle on its gear and "
+                    "still? The VIO frame is aligned to it either way."
+                )
+            self._world_aligned = True
+            return True
+
+        if now - self._align_wait_start >= self._px4_attitude_wait_s:
+            self._alignment_desc = "level (no PX4 attitude)"
+            self.get_logger().warn(
+                f"No PX4 attitude on {self._px4_attitude_topic} after "
+                f"{self._px4_attitude_wait_s:.0f}s; assuming the vehicle is level. "
+                "Startup tilt will tilt the whole VIO frame."
+            )
+            self._world_aligned = True
+            return True
+        return False
 
     def _pose_health_gate(self, tracker, pose: Any, timestamp_ns: int) -> bool:
         """Decide whether this pose is trustworthy enough to send to PX4.
@@ -1199,7 +1506,12 @@ class CuVslamPublisherNode(Node):
 
         status = DiagnosticStatus()
         status.name = "oak_d_visual_odometry: rates"
-        status.hardware_id = str(self.get_parameter("device_id").value or "any")
+        status.hardware_id = str(
+            self.get_parameter(
+                "realsense_serial" if self._camera_backend == "realsense" else "device_id"
+            ).value
+            or "any"
+        )
 
         # camera_fps is the contract: the stereo pipeline should deliver every
         # frame requested. Sustained shortfall means the device-wide frame
@@ -1244,6 +1556,7 @@ class CuVslamPublisherNode(Node):
                 else str(self._last_landmarks_3d),
             ),
             ("reset_counter", str(self._reset_counter)),
+            ("startup_alignment", self._alignment_desc),
         ]
         status.values = [KeyValue(key=k, value=v) for k, v in values]
 

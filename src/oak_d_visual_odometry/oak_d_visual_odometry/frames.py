@@ -87,6 +87,24 @@ def r_ned_from_body_level(init_yaw_offset_rad: float) -> np.ndarray:
     )
 
 
+def roll_pitch_from_r_ned_body(r_ned_body: np.ndarray) -> tuple[float, float]:
+    """Roll and pitch (ZYX Euler, radians) of a body FRD -> NED rotation."""
+    pitch = float(np.arcsin(np.clip(-r_ned_body[2, 0], -1.0, 1.0)))
+    roll = float(np.arctan2(r_ned_body[2, 1], r_ned_body[2, 2]))
+    return roll, pitch
+
+
+def r_ned_from_body_tilted(
+    roll_rad: float, pitch_rad: float, yaw_rad: float
+) -> np.ndarray:
+    """Body FRD -> NED for ZYX Euler angles: Rz(yaw) @ Ry(pitch) @ Rx(roll)."""
+    cr, sr = np.cos(roll_rad), np.sin(roll_rad)
+    cp, sp = np.cos(pitch_rad), np.sin(pitch_rad)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+    return r_ned_from_body_level(yaw_rad) @ ry @ rx
+
+
 def r_ned_from_cuvslam_world(
     init_yaw_offset_rad: float, r_body_cam: np.ndarray = R_BODY_FROM_CAM_OPTICAL
 ) -> np.ndarray:

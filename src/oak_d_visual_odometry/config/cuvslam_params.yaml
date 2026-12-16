@@ -35,39 +35,32 @@ oak_d_cuvslam_publisher:
 
 oak_d_cuvslam_px4_publisher:
   ros__parameters:
-    # VIO always uses the OAK-D S2 (the only camera on the airframe since the
-    # OAK-D Lite was removed 2026-07-16).
-    device_id: "1944301041EB1B1300"
-    width: 640
-    height: 400
-    # MEASURED 2026-07-20 on this rig, do not raise casually. The binding
-    # constraint is a DEVICE-WIDE budget of ~50 delivered frames/s shared
-    # across the stereo pair and CAM_A -- NOT the sensors (OV7251 global
-    # shutter does 640x480 at 117 fps) and NOT host compute (track() means
-    # 4-6 ms, a ~200 Hz ceiling). Past ~50 total the sync queue backlogs and
-    # pose age explodes; the stereo rate stops improving or goes backwards.
-    #
-    #   camera_fps + rgb_fps -> tracked Hz / ev_lat
-    #     30 + 10 = 40  ->  30.0 Hz /  39 ms
-    #     40 + 10 = 50  ->  40.8 Hz /  60 ms   <-- best, current setting
-    #     40 + 15 = 55  ->  40.1 Hz / 230 ms
-    #     45 + 10 = 55  ->  44.0 Hz / 242 ms
-    #     50 + 10 = 60  ->  42.5 Hz / 222 ms
-    #     60 + 30 = 90  ->  22.4 Hz / 405 ms   <-- the old 435 ms mystery
-    #
-    # This is what EKF2_DELAY_MAX has to cover, so latency wins over raw
-    # rate. rgb_fps 10 is ample for the drogue detector (YOLO sustains
-    # 15-20 Hz at best). Re-measure with the 10 s "track() stats" line after
-    # any change: n/10 must equal camera_fps, frame_gaps must be 0, and
-    # ev_lat must stay under ~100 ms.
-    camera_fps: 40.0
-    rgb_fps: 10.0
+    # 2026-12-15: the OAK-D S2 was replaced by an Intel RealSense D435i
+    # (serial 261222076630). Set camera_backend: oak + device_id to go back;
+    # the measured OAK budget was 640x400, camera_fps 40 + rgb_fps 10 (a
+    # device-wide ~50 frames/s limit -- see git history of this file).
+    camera_backend: realsense
+    realsense_serial: "261222076630"
+    realsense_emitter_enabled: false
+    device_id: ""
+    # 848x480 is the infrared imagers' full 87 deg FOV (640x480 crops the
+    # sides). Bench 2026-12-15 with sensor-level streaming: 30/60/90 Hz all
+    # delivered with ~10 ms capture latency and zero gaps, the color stream
+    # running alongside. Re-measure with the 10 s "track() stats" line after
+    # any change: n/10 must equal camera_fps and frame_gaps must be 0.
+    width: 848
+    height: 480
+    camera_fps: 60.0
+    # Snaps to a D435i color rate (6/15/30/60); YOLO sustains 15-20 Hz.
+    rgb_fps: 15.0
     warmup_frames: 30
     publish_rgb: true
     publish_stereo_images: false
     publish_features: true
     feature_point_radius: 3
-    publish_imu: true
+    # RealSense backend is stereo-only (the node ignores both IMU flags):
+    # the D435i Motion Module does not enumerate on this Jetson kernel yet.
+    publish_imu: false
     # Stereo-only for now. IMU fusion is disabled after the 2026-07-07 bench
     # walks: every camera-stream stall turned into an inertial dead-reckoning
     # teleport (6-38 m) that permanently corrupted the tracker state, and the
@@ -101,7 +94,8 @@ oak_d_cuvslam_px4_publisher:
     imu_accel_random_walk: 0.0001
     use_gpu: true
     async_sba: false
-    rectified_stereo_camera: false
+    # D435i infrared streams are factory-rectified (the node forces this).
+    rectified_stereo_camera: true
     world_frame_id: cuvslam_world
     rig_frame_id: oak_camera
     left_frame_id: oak_left_camera
@@ -118,6 +112,16 @@ oak_d_cuvslam_px4_publisher:
     rgb_camera_info_topic: /front/camera/camera_info
     px4_topic: /fmu/in/vehicle_visual_odometry
     init_yaw_offset_deg: 0.0
+    # Level the VIO frame with the Pixhawk's attitude when tracking starts
+    # (roll/pitch from EKF2, averaged over 1 s; heading stays vision-defined
+    # via init_yaw_offset_deg). Removes the "vehicle must be level at node
+    # start" assumption. Tracking waits up to px4_attitude_wait_s for
+    # /fmu/out/vehicle_attitude, then falls back to level with a warning.
+    # The result is on ~/diagnostics as startup_alignment.
+    align_with_px4_attitude: true
+    px4_attitude_topic: /fmu/out/vehicle_attitude
+    px4_attitude_wait_s: 10.0
+    px4_attitude_window_s: 1.0
     # OAK-D S2 moved to the forward mount (2026-07-16) after the 30/45 degree
     # tilted mounts produced scale errors in flight; forward-facing ground
     # tests read near-perfect on /slam/odometry. Boresight along body +X,
@@ -125,11 +129,19 @@ oak_d_cuvslam_px4_publisher:
     # (angle of depression) or set R_body_cam_override with a 3x3 matrix,
     # and re-verify against static gravity via the EEPROM IMU->CAM_A
     # extrinsics (see frames.r_body_from_cam_depression).
+    # D435i confirmed forward-facing, upright, in the OAK's old spot
+    # (2026-12-15). Rig origin is its LEFT infrared imager. Startup tilt of
+    # the vehicle is handled by align_with_px4_attitude; a mount-angle error
+    # still tilts the VIO frame (~1.7 cm cross-axis error per metre moved per
+    # degree), so keep the mount within ~1-2 deg.
     camera_mounting: forward
-    # Camera lever arm, measured 2026-07-16: 12.5 cm forward of the FC,
-    # centered laterally, 2.5 cm above it (FRD: up is -z). Keep
-    # EKF2_EV_POS_X/Y/Z at 0 — the node applies this arm itself.
-    t_body_cam: [0.125, 0.0, -0.025]
+    # Lever arm from the FC to the left IR imager, FRD. The OAK's
+    # [0.125, 0, -0.025] shifted 1.75 cm left (-y) for the imager's offset
+    # from the D435i centre. Errors here only matter while rotating
+    # (<= 1.4 cm position error per cm of lever-arm error at a 90 deg yaw),
+    # so +-1 cm is plenty. Re-measure z if the D435i centre isn't at the
+    # height of the OAK's lens.
+    t_body_cam: [0.125, -0.0175, -0.025]
     R_body_cam_override: []
     # Exclude features near the distorted borders of the unrectified mono
     # images, per NVIDIA's OAK-D example (50/70/70 at 1280x720, scaled to
@@ -138,8 +150,10 @@ oak_d_cuvslam_px4_publisher:
     # cut to 64 px (10% of width, the TROUBLESHOOTING.md step-8 maximum,
     # mirrored per eye like Isaac ROS) because that strip is outside the
     # stereo overlap and can never triangulate.
-    left_border_mask: [25, 0, 64, 35]
-    right_border_mask: [25, 0, 35, 64]
+    # OAK values were [25,0,64,35]/[25,0,35,64] for its unrectified,
+    # distorted mono images; the D435i's rectified pair needs no mask.
+    left_border_mask: [0, 0, 0, 0]
+    right_border_mask: [0, 0, 0, 0]
     # cuVSLAM's broken-stream threshold. <= 0 auto-selects 3 frame intervals
     # (0.1 s at 30 fps) so the tracker itself treats a stalled stream as a
     # discontinuity instead of LK-tracking across it (the library default of
@@ -163,7 +177,9 @@ oak_d_cuvslam_px4_publisher:
     # The residual scatter about the same fit is reported as an empirical
     # position variance wherever it exceeds the floors above — unlike the
     # tracker covariance it actually grows when tracking degrades.
-    velocity_window_frames: 10
+    # 15 frames at 60 Hz = 250 ms, the same time span the OAK flew with
+    # (10 frames at 40 Hz).
+    velocity_window_frames: 15
     use_empirical_covariance: false
     # Warn when a single track() call blocks the pipeline loop longer than
     # this (frames drop while it runs); a stereo-frame gap longer than
